@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#2E86C1">
+<title>Zippy Zebra</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+html,body{width:100%;height:100%;overflow:hidden;background:#111;touch-action:none;overscroll-behavior:none;position:fixed;top:0;left:0;right:0;bottom:0}
+body{display:flex;justify-content:center;align-items:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+canvas{display:block;touch-action:none;image-rendering:auto;-webkit-touch-callout:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function(){
+"use strict";
+
+/* ═══════════════════════════════════════════════
+   CANVAS & RENDERING SETUP
+   ═══════════════════════════════════════════════ */
+const cv = document.getElementById("c");
+const cx = cv.getContext("2d", { alpha: false, desynchronized: true });
+
+/* ═══════════════════════════════════════════════
+   CONSTANTS
+   ═══════════════════════════════════════════════ */
+const GW = 420;
+const GH = 700;
+const GND_H = 80;
+const PL = GH - GND_H;
+
+const ZX = 95;
+const ZEBRA_HW = 15; /* half-width collision */
+const ZEBRA_HH = 11; /* half-height collision */
+
+const GRAVITY = 1520;
+const FLAP_VEL = -435;
+const MAX_FALL = 820;
+const MAX_ROT = Math.PI / 2.3;
+
+const PIPE_W = 55;
+const PIPE_CAP_H = 28;
+const PIPE_CAP_PAD = 6;
+
+const ST_MENU = 0;
+const ST_PLAY = 1;
+const ST_DEAD = 2;
+
+const LEVELS = [
+  { min: 0,  speed: 150, gap: 195, interval: 2.0 },
+  { min: 5,  speed: 185, gap: 170, interval: 1.72 },
+  { min: 10, speed: 220, gap: 150, interval: 1.50 },
+  { min: 20, speed: 255, gap: 132, interval: 1.32 },
+  { min: 35, speed: 290, gap: 118, interval: 1.18 }
+];
+
+const FDT = 1 / 60;
+const MAX_ACC = 0.12;
+
+/* ═══════════════════════════════════════════════
+   EASING HELPERS
+   ═══════════════════════════════════════════════ */
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+function easeOutElastic(t) {
+  if (t === 0 || t === 1) return t;
+  return Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * (2 * Math.PI / 3)) + 1;
+}
+
+/* ═══════════════════════════════════════════════
+   GAME STATE
+   ═══════════════════════════════════════════════ */
+let state = ST_MENU;
+let score = 0;
+let displayScore = 0; /* animated score counter */
+let highScore = 0;
+let level = 1;
+let isNewBest = false;
+
+/* Zebra physics */
+let zy = 0, zvy = 0, zRot = 0, zRotTarget = 0;
+let flapTimer = 0;
+let alive = true;
+
+/* Pipes */
+let pipes = [];
+let pipeTimer = 0;
+
+/* World */
+let groundX = 0;
+let t = 0;
+
+/* FX */
+let particles = [];
+let shakeAmt = 0;
+let flashAlpha = 0;
+let lvlFlashT = 0;
+let scorePopT = 0;
+let deathFadeT = 0;
+let menuFadeT = 0;
+
+/* Loop */
+let lastTS = -1;
+let accum = 0;
+let inputCD = 0;
+
+/* Pre-generated clouds */
+const CLOUDS = Array.from({ length: 8 }, (_, i) => ({
+  x: (i / 8) * (GW + 200) - 100 + Math.random() * 40,
+  y: 25 + Math.random() * 190,
+  w: 45 + Math.random() * 85,
+  h: 16 + Math.random() * 24,
+  depth: 0.06 + Math.random() * 0.18,
+  alpha: 0.08 + Math.random() * 0.14
+}));
+
+/* ═══════════════════════════════════════════════
+   AUDIO — Web Audio synth + background music
+   ═══════════════════════════════════════════════ */
+let audioCtx = null;
+let bgMusic = null;
+let bgMusicOn = false;
+
+function ensureAudio() {
+  if (audioCtx) {
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } else {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+  if (!bgMusicOn) startBGMusic();
+}
+
+function startBGMusic() {
+  if (bgMusicOn) return;
+  try {
+    bgMusic = new Audio("Public/Zip_Zip_Zebra_.mp3");
+    bgMusic.loop = true;
+    bgMusic.volume = 0.30;
+    const p = bgMusic.play();
+    if (p && p.catch) p.catch(() => {});
+    bgMusicOn = true;
+  } catch (e) {}
+}
+
+function tone(freq, dur, type, vol) {
+  if (!audioCtx || audioCtx.state !== "running") return;
+  try {
+    const now = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, now);
+    g.gain.setValueAtTime(vol, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(now); o.stop(now + dur);
+  } catch (e) {}
+}
+
+function sfxFlap()  { tone(500, 0.07, "sine", 0.08); }
+function sfxScore() { tone(880, 0.09, "square", 0.04); setTimeout(() => tone(1100, 0.12, "square", 0.04), 65); }
+function sfxDie()   { tone(260, 0.24, "sawtooth", 0.07); setTimeout(() => tone(160, 0.35, "sawtooth", 0.04), 95); }
+function sfxLevel() { tone(660, 0.09, "square", 0.04); setTimeout(() => tone(880, 0.09, "square", 0.04), 75); setTimeout(() => tone(1100, 0.14, "square", 0.04), 150); }
+
+function haptic(ms) {
+  if (navigator.vibrate) navigator.vibrate(ms);
+}
+
+/* ═══════════════════════════════════════════════
+   RESIZE — DPI-aware + safe area
+   ═══════════════════════════════════════════════ */
+let dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const aspect = GW / GH;
+  const safeW = window.innerWidth;
+  const safeH = window.innerHeight;
+  let w = safeW, h = safeH;
+
+  if (w / h > aspect) w = h * aspect;
+  else h = w / aspect;
+
+  cv.width  = Math.round(GW * dpr);
+  cv.height = Math.round(GH * dpr);
+  cv.style.width  = Math.floor(w) + "px";
+  cv.style.height = Math.floor(h) + "px";
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+/* ═══════════════════════════════════════════════
+   INPUT
+   ═══════════════════════════════════════════════ */
+function handleTap() {
+  const now = performance.now();
+  if (now - inputCD < 70) return;
+  inputCD = now;
+  ensureAudio();
+
+  switch (state) {
+    case ST_MENU:
+      menuFadeT = 0.01;
+      resetGame();
+      state = ST_PLAY;
+      doFlap();
+      break;
+    case ST_PLAY:
+      doFlap();
+      break;
+    case ST_DEAD:
+      if (deathFadeT > 0.6) {
+        deathFadeT = 0;
+        resetGame();
+        state = ST_PLAY;
+        doFlap();
+      }
+      break;
+  }
+}
+
+/* ═══════════════════════════════════════════════
+   GAME LOGIC
+   ═══════════════════════════════════════════════ */
+function resetGame() {
+  zy = PL * 0.42;
+  zvy = 0;
+  zRot = 0;
+  zRotTarget = 0;
+  flapTimer = 0;
+  alive = true;
+  pipes = [];
+  pipeTimer = -0.5;
+  score = 0;
+  displayScore = 0;
+  level = 1;
+  isNewBest = false;
+  particles = [];
+  shakeAmt = 0;
+  flashAlpha = 0;
+  lvlFlashT = 0;
+  scorePopT = 0;
+  deathFadeT = 0;
+  menuFadeT = 0;
+  groundX = 0;
+}
+
+function doFlap() {
+  zvy = FLAP_VEL;
+  flapTimer = 0.26;
+  sfxFlap();
+  haptic(12);
+
+  for (let i = 0; i < 5; i++) {
+    particles.push({
+      x: ZX - 10 + Math.random() * 8,
+      y: zy + Math.random() * 12,
+      vx: -70 - Math.random() * 120,
+      vy: 20 + Math.random() * 80,
+      life: 1, decay: 1.8 + Math.random() * 0.5,
+      size: 1.5 + Math.random() * 3.5,
+      r: 255, g: 255, b: 255
+    });
+  }
+}
+
+function die() {
+  if (!alive) return;
+  state = ST_DEAD;
+  alive = false;
+  flashAlpha = 0.45;
+  shakeAmt = 14;
+  deathFadeT = 0;
+  sfxDie();
+  haptic(50);
+
+  for (let i = 0; i < 20; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 50 + Math.random() * 240;
+    const stripe = Math.random() > 0.5;
+    particles.push({
+      x: ZX + (Math.random() - 0.5) * 18,
+      y: zy + (Math.random() - 0.5) * 10,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp - 90,
+      life: 1, decay: 0.55 + Math.random() * 0.7,
+      size: 2 + Math.random() * 5.5,
+      r: stripe ? 26 : 255,
+      g: stripe ? 26 : 255,
+      b: stripe ? 26 : 255
+    });
+  }
+
+  if (score > highScore) {
+    highScore = score;
+    try { localStorage.setItem("zippyZebraHighScore", String(highScore)); } catch (e) {}
+    isNewBest = true;
+  } else {
+    isNewBest = false;
+  }
+}
+
+function getCfg() {
+  for (let i = LEVELS.length - 1; i >= 0; i--)
+    if (score >= LEVELS[i].min) return LEVELS[i];
+  return LEVELS[0];
+}
+
+function getLvlNum() {
+  for (let i = LEVELS.length - 1; i >= 0; i--)
+    if (score >= LEVELS[i].min) return i + 1;
+  return 1;
+}
+
+function spawnPipe() {
+  const c = getCfg();
+  const half = c.gap / 2;
+  const minY = half + 55;
+  const maxY = PL - half - 55;
+  pipes.push({
+    x: GW + 35,
+    cy: minY + Math.random() * Math.max(1, maxY - minY),
+    scored: false
+  });
+}
+
+function checkCollision() {
+  const lx = ZX - ZEBRA_HW, rx = ZX + ZEBRA_HW;
+  const ty = zy - ZEBRA_HH, by = zy + ZEBRA_HH;
+  if (by >= PL || ty <= 0) return true;
+
+  const c = getCfg();
+  const half = c.gap / 2;
+  for (let i = 0; i < pipes.length; i++) {
+    const p = pipes[i];
+    const pL = p.x - PIPE_CAP_PAD - 1;
+    const pR = p.x + PIPE_W + PIPE_CAP_PAD + 1;
+    const gT = p.cy - half, gB = p.cy + half;
+    if (rx > pL && lx < pR && (ty < gT || by > gB)) return true;
+  }
+  return false;
+}
+
+/* ═══════════════════════════════════════════════
+   UPDATE — fixed timestep
+   ═══════════════════════════════════════════════ */
+function update(dt) {
+  t += dt;
+
+  /* Animated score display */
+  if (displayScore < score) {
+    displayScore += dt * 8;
+    if (displayScore > score) displayScore = score;
+  }
+
+  /* Particles — always */
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 200 * dt;
+    p.life -= p.decay * dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  /* Timers */
+  if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - dt * 1.4);
+  if (lvlFlashT > 0) lvlFlashT -= dt;
+  if (scorePopT > 0) scorePopT -= dt;
+  if (shakeAmt > 0.2) shakeAmt *= Math.pow(0.85, dt * 60);
+  else shakeAmt = 0;
+
+  /* ─ Menu idle ─ */
+  if (state === ST_MENU) {
+    groundX = (groundX + 90 * dt) % 26;
+    if (menuFadeT > 0 && menuFadeT < 1) menuFadeT = Math.min(1, menuFadeT + dt * 3);
+    return;
+  }
+
+  /* ─ Playing ─ */
+  if (state === ST_PLAY) {
+    const c = getCfg();
+    if (flapTimer > 0) flapTimer -= dt;
+
+    /* Physics */
+    zvy += GRAVITY * dt;
+    if (zvy > MAX_FALL) zvy = MAX_FALL;
+    zy += zvy * dt;
+    if (zy < 14) { zy = 14; if (zvy < 0) zvy *= 0.3; }
+
+    /* Spring rotation */
+    zRotTarget = zvy < 0
+      ? clamp((zvy / FLAP_VEL) * 0.45, -0.48, 0)
+      : clamp((zvy / MAX_FALL) * MAX_ROT, 0, MAX_ROT);
+    /* Spring toward target — snappy but smooth */
+    const springK = 8;
+    const dampK = 4.5;
+    const springForce = (zRotTarget - zRot) * springK - zvy * 0.002 * dampK;
+    zRot += springForce * dt;
+    zRot = clamp(zRot, -0.5, MAX_ROT);
+
+    /* Ground scroll */
+    groundX = (groundX + c.speed * dt) % 26;
+
+    /* Pipe spawn */
+    pipeTimer += dt;
+    if (pipeTimer >= c.interval) { spawnPipe(); pipeTimer = 0; }
+
+    /* Pipe movement + scoring */
+    for (let i = pipes.length - 1; i >= 0; i--) {
+      const p = pipes[i];
+      p.x -= c.speed * dt;
+
+      if (!p.scored && p.x + PIPE_W < ZX) {
+        p.scored = true;
+        score++;
+        scorePopT = 0.32;
+        sfxScore();
+        haptic(8);
+
+        for (let j = 0; j < 3; j++) {
+          particles.push({
+            x: ZX + 15, y: 52,
+            vx: 25 + Math.random() * 50,
+            vy: -35 - Math.random() * 40,
+            life: 1, decay: 2,
+            size: 1.5 + Math.random() * 2,
+            r: 255, g: 215, b: 0
+          });
+        }
+
+        const nl = getLvlNum();
+        if (nl > level) { level = nl; lvlFlashT = 2.0; sfxLevel(); haptic(25); }
+      }
+      if (p.x < -PIPE_W - 50) pipes.splice(i, 1);
+    }
+
+    if (checkCollision()) die();
+  }
+
+  /* ─ Dead ─ */
+  if (state === ST_DEAD) {
+    deathFadeT += dt;
+    if (!alive) {
+      zvy += GRAVITY * 0.7 * dt;
+      if (zvy > MAX_FALL) zvy = MAX_FALL;
+      zy += zvy * dt;
+      if (zy + ZEBRA_HH >= PL) { zy = PL - ZEBRA_HH; zvy = 0; }
+      zRot = lerp(zRot, MAX_ROT, Math.min(1, 2.5 * dt));
+    }
+  }
+}
+
+/* ═══════════════════════════════════════════════
+   RENDER
+   ═══════════════════════════════════════════════ */
+function render() {
+  cx.clearRect(0, 0, GW, GH);
+  cx.save();
+
+  if (shakeAmt > 0.3) {
+    cx.translate(
+      (Math.random() - 0.5) * shakeAmt * 2,
+      (Math.random() - 0.5) * shakeAmt * 2
+    );
+  }
+
+  drawSky();
+  drawStars();
+  drawClouds();
+  drawHillsBack();
+  drawHillsFront();
+
+  for (let i = 0; i < pipes.length; i++) drawPipe(pipes[i]);
+
+  const dy = state === ST_MENU ? PL * 0.42 + Math.sin(t * 2.3) * 13 : zy;
+  drawZebra(ZX, dy, zRot, flapTimer);
+
+  drawGround();
+  drawParticles();
+  drawVignette();
+
+  cx.restore();
+
+  if (flashAlpha > 0) {
+    cx.globalAlpha = flashAlpha * 0.45;
+    cx.fillStyle = "#cc2222";
+    cx.fillRect(0, 0, GW, GH);
+    cx.globalAlpha = 1;
+  }
+
+  drawUI();
+}
+
+/* ── Sky ── */
+function drawSky() {
+  const g = cx.createLinearGradient(0, 0, 0, PL);
+  g.addColorStop(0,    "#2B7BBF");
+  g.addColorStop(0.25, "#4FA3D6");
+  g.addColorStop(0.50, "#7FC4E3");
+  g.addColorStop(0.70, "#A9DFBF");
+  g.addColorStop(0.88, "#F7DC6F");
+  g.addColorStop(1,    "#F0C040");
+  cx.fillStyle = g;
+  cx.fillRect(0, 0, GW, PL + 4);
+}
+
+/* ── Stars (subtle) ── */
+function drawStars() {
+  cx.fillStyle = "rgba(255,255,255,0.25)";
+  for (let i = 0; i < 6; i++) {
+    const sx = (i * 97 + 30) % GW;
+    const sy = 10 + (i * 43) % 80;
+    const pulse = 0.5 + 0.5 * Math.sin(t * 1.5 + i * 2.1);
+    cx.globalAlpha = pulse * 0.3;
+    cx.beginPath();
+    cx.arc(sx, sy, 1.2, 0, Math.PI * 2);
+    cx.fill();
+  }
+  cx.globalAlpha = 1;
+}
+
+/* ── Clouds ── */
+function drawClouds() {
+  for (let i = 0; i < CLOUDS.length; i++) {
+    const c = CLOUDS[i];
+    const x = ((c.x - groundX * c.depth) % (GW + 200) + GW + 200) % (GW + 200) - 100;
+    cx.fillStyle = `rgba(255,255,255,${c.alpha})`;
+    cx.beginPath(); cx.ellipse(x, c.y, c.w * 0.48, c.h * 0.48, 0, 0, Math.PI * 2); cx.fill();
+    cx.beginPath(); cx.ellipse(x - c.w * 0.28, c.y + 4, c.w * 0.34, c.h * 0.38, 0, 0, Math.PI * 2); cx.fill();
+    cx.beginPath(); cx.ellipse(x + c.w * 0.26, c.y + 2, c.w * 0.28, c.h * 0.32, 0, 0, Math.PI * 2); cx.fill();
+  }
+}
+
+/* ── Parallax hills ── */
+function drawHillsBack() {
+  cx.fillStyle = "rgba(100,165,90,0.22)";
+  cx.beginPath();
+  cx.moveTo(0, PL);
+  for (let x = 0; x <= GW; x += 3) {
+    const ox = x - groundX * 0.22;
+    const h = Math.sin(ox * 0.010) * 30 + Math.sin(ox * 0.004 + 1) * 40 + 30;
+    cx.lineTo(x, PL - h);
+  }
+  cx.lineTo(GW, PL);
+  cx.closePath();
+  cx.fill();
+}
+
+function drawHillsFront() {
+  cx.fillStyle = "rgba(80,148,68,0.32)";
+  cx.beginPath();
+  cx.moveTo(0, PL);
+  for (let x = 0; x <= GW; x += 3) {
+    const ox = x - groundX * 0.45;
+    const h = Math.sin(ox * 0.013) * 22 + Math.sin(ox * 0.006 + 2) * 26 + 18;
+    cx.lineTo(x, PL - h);
+  }
+  cx.lineTo(GW, PL);
+  cx.closePath();
+  cx.fill();
+}
+
+/* ── Pipe ── */
+function drawPipe(pipe) {
+  const cfg = getCfg();
+  const half = cfg.gap / 2;
+  const gT = pipe.cy - half, gB = pipe.cy + half;
+  const cX = pipe.x - PIPE_CAP_PAD, cW = PIPE_W + PIPE_CAP_PAD * 2;
+
+  /* Body gradient */
+  function bodyG() {
+    const g = cx.createLinearGradient(pipe.x, 0, pipe.x + PIPE_W, 0);
+    g.addColorStop(0,    "#1C6820");
+    g.addColorStop(0.12, "#248828");
+    g.addColorStop(0.30, "#30A834");
+    g.addColorStop(0.72, "#269430");
+    g.addColorStop(1,    "#185E1C");
+    return g;
+  }
+  /* Cap gradient */
+  function capG() {
+    const g = cx.createLinearGradient(cX, 0, cX + cW, 0);
+    g.addColorStop(0,    "#228C26");
+    g.addColorStop(0.15, "#34B838");
+    g.addColorStop(0.32, "#40CC44");
+    g.addColorStop(0.85, "#34B838");
+    g.addColorStop(1,    "#1C7020");
+    return g;
+  }
+
+  /* Top body */
+  const tbH = gT - PIPE_CAP_H;
+  if (tbH > 0) {
+    cx.fillStyle = bodyG();
+    cx.fillRect(pipe.x, 0, PIPE_W, tbH);
+    cx.fillStyle = "rgba(255,255,255,0.10)";
+    cx.fillRect(pipe.x + 4, 0, 5, tbH);
+  }
+
+  /* Top cap */
+  cx.fillStyle = capG();
+  cx.fillRect(cX, gT - PIPE_CAP_H, cW, PIPE_CAP_H);
+  cx.fillStyle = "rgba(255,255,255,0.12)";
+  cx.fillRect(cX + 4, gT - PIPE_CAP_H + 2, 5, PIPE_CAP_H - 4);
+  cx.strokeStyle = "#185E1C";
+  cx.lineWidth = 1.2;
+  cx.strokeRect(cX + 0.5, gT - PIPE_CAP_H + 0.5, cW - 1, PIPE_CAP_H - 1);
+
+  /* Bottom cap */
+  cx.fillStyle = capG();
+  cx.fillRect(cX, gB, cW, PIPE_CAP_H);
+  cx.fillStyle = "rgba(255,255,255,0.12)";
+  cx.fillRect(cX + 4, gB + 2, 5, PIPE_CAP_H - 4);
+  cx.strokeStyle = "#185E1C";
+  cx.lineWidth = 1.2;
+  cx.strokeRect(cX + 0.5, gB + 0.5, cW - 1, PIPE_CAP_H - 1);
+
+  /* Bottom body */
+  const bY = gB + PIPE_CAP_H, bH = PL - bY;
+  if (bH > 0) {
+    cx.fillStyle = bodyG();
+    cx.fillRect(pipe.x, bY, PIPE_W, bH);
+    cx.fillStyle = "rgba(255,255,255,0.10)";
+    cx.fillRect(pipe.x + 4, bY, 5, bH);
+  }
+}
+
+/* ── Zebra ── */
+function drawZebra(x, y, rot, ft) {
+  cx.save();
+  cx.translate(x, y);
+  cx.rotate(rot);
+
+  const legA = ft > 0 ? easeOutCubic(Math.min(ft / 0.26, 1)) * 8 : Math.sin(t * 3) * 0.7;
+  const bob = state === ST_PLAY ? Math.sin(t * 3.3) * 2.2 : Math.sin(t * 2) * 3;
+  const tw = Math.sin(t * 2.8) * 5.5;
+  const by = bob;
+
+  /* Tail */
+  cx.strokeStyle = "#1a1a1a";
+  cx.lineWidth = 2.8;
+  cx.lineCap = "round";
+  cx.beginPath();
+  cx.moveTo(-21, -1 + by);
+  cx.bezierCurveTo(-27, -8 + tw + by, -33, 1 + tw + by, -27, 11 + tw + by);
+  cx.stroke();
+  cx.fillStyle = "#111";
+  cx.beginPath(); cx.ellipse(-26, 12 + tw + by, 3.6, 5, 0.3, 0, Math.PI * 2); cx.fill();
+
+  /* Hind legs */
+  cx.strokeStyle = "#eee";
+  cx.lineWidth = 5;
+  cx.lineCap = "round";
+  cx.beginPath(); cx.moveTo(-8, 9 + by); cx.lineTo(-9, 22 + legA); cx.stroke();
+  cx.beginPath(); cx.moveTo(-1, 9 + by); cx.lineTo(-2, 22 - legA); cx.stroke();
+  cx.fillStyle = "#3a3a3a";
+  cx.beginPath(); cx.ellipse(-9, 23 + legA, 3, 2, 0, 0, Math.PI * 2); cx.fill();
+  cx.beginPath(); cx.ellipse(-2, 23 - legA, 3, 2, 0, 0, Math.PI * 2); cx.fill();
+
+  /* Body */
+  const bg = cx.createRadialGradient(0, by, 2, 0, by, 24);
+  bg.addColorStop(0, "#fff");
+  bg.addColorStop(0.6, "#f4f4f4");
+  bg.addColorStop(1, "#e4e4e4");
+  cx.fillStyle = bg;
+  cx.beginPath(); cx.ellipse(0, by, 24, 14, 0, 0, Math.PI * 2); cx.fill();
+
+  /* Stripes */
+  cx.save();
+  cx.beginPath(); cx.ellipse(0, by, 23, 13, 0, 0, Math.PI * 2); cx.clip();
+  cx.fillStyle = "#1a1a1a";
+  for (let i = 0; i < 6; i++) {
+    cx.beginPath(); cx.ellipse(-16 + i * 6, by, 2.2, 16, 0.15, 0, Math.PI * 2); cx.fill();
+  }
+  cx.restore();
+
+  /* Front legs */
+  cx.strokeStyle = "#eee";
+  cx.lineWidth = 5;
+  cx.lineCap = "round";
+  cx.beginPath(); cx.moveTo(8, 9 + by); cx.lineTo(7, 22 - legA); cx.stroke();
+  cx.beginPath(); cx.moveTo(14, 9 + by); cx.lineTo(13, 22 + legA); cx.stroke();
+  cx.fillStyle = "#3a3a3a";
+  cx.beginPath(); cx.ellipse(7, 23 - legA, 3, 2, 0, 0, Math.PI * 2); cx.fill();
+  cx.beginPath(); cx.ellipse(13, 23 + legA, 3, 2, 0, 0, Math.PI * 2); cx.fill();
+
+  /* Neck */
+  cx.fillStyle = "#f6f6f6";
+  cx.beginPath();
+  cx.moveTo(15, -1 + by); cx.quadraticCurveTo(22, -17 + by, 27, -10 + by);
+  cx.lineTo(22, 1 + by); cx.closePath(); cx.fill();
+  cx.fillStyle = "#1a1a1a";
+  cx.beginPath(); cx.ellipse(19, -5 + by, 1.5, 6, -0.22, 0, Math.PI * 2); cx.fill();
+  cx.beginPath(); cx.ellipse(22, -8 + by, 1.3, 5, -0.22, 0, Math.PI * 2); cx.fill();
+
+  /* Mane */
+  cx.fillStyle = "#1a1a1a";
+  const mane = [[16,-5,18,-15,20,-5],[19,-8,21,-16,23,-8],[22,-9,24,-17,26,-9]];
+  for (let i = 0; i < mane.length; i++) {
+    const m = mane[i];
+    cx.beginPath(); cx.moveTo(m[0], m[1]+by); cx.lineTo(m[2], m[3]+by); cx.lineTo(m[4], m[5]+by); cx.closePath(); cx.fill();
+  }
+
+  /* Head */
+  const hg = cx.createRadialGradient(29, -3 + by, 1, 29, -3 + by, 13);
+  hg.addColorStop(0, "#fff"); hg.addColorStop(1, "#eee");
+  cx.fillStyle = hg;
+  cx.beginPath(); cx.ellipse(29, -3 + by, 12, 10, -0.07, 0, Math.PI * 2); cx.fill();
+
+  /* Head stripes */
+  cx.fillStyle = "#1a1a1a";
+  cx.beginPath(); cx.ellipse(25, -1 + by, 1.8, 7, -0.07, 0, Math.PI * 2); cx.fill();
+  cx.beginPath(); cx.ellipse(30, -2 + by, 1.5, 6, -0.07, 0, Math.PI * 2); cx.fill();
+  cx.beginPath(); cx.ellipse(34, -1 + by, 1.2, 4.5, -0.07, 0, Math.PI * 2); cx.fill();
+
+  /* Ear */
+  cx.fillStyle = "#fff";
+  cx.beginPath(); cx.moveTo(22, -12 + by); cx.lineTo(25, -25 + by); cx.lineTo(28, -12 + by); cx.closePath(); cx.fill();
+  cx.strokeStyle = "#ddd"; cx.lineWidth = 0.7; cx.stroke();
+  cx.fillStyle = "#f0a0a0";
+  cx.beginPath(); cx.moveTo(23.5, -12.5 + by); cx.lineTo(25, -21 + by); cx.lineTo(27.5, -12.5 + by); cx.closePath(); cx.fill();
+
+  /* Eye */
+  cx.fillStyle = "#111";
+  cx.beginPath(); cx.ellipse(34, -5.5 + by, 3.6, 3.6, 0, 0, Math.PI * 2); cx.fill();
+  cx.fillStyle = "#fff";
+  cx.beginPath(); cx.ellipse(35.5, -7.2 + by, 1.4, 1.4, 0, 0, Math.PI * 2); cx.fill();
+  cx.fillStyle = "rgba(255,255,255,0.45)";
+  cx.beginPath(); cx.arc(33, -3.5 + by, 0.6, 0, Math.PI * 2); cx.fill();
+
+  /* Nostril */
+  cx.fillStyle = "#666";
+  cx.beginPath(); cx.ellipse(40, -1 + by, 2, 1.4, 0, 0, Math.PI * 2); cx.fill();
+
+  /* Smile */
+  cx.strokeStyle = "#bbb"; cx.lineWidth = 0.8;
+  cx.beginPath(); cx.arc(35, 2 + by, 4.5, 0.15, Math.PI * 0.3); cx.stroke();
+
+  cx.restore();
+}
+
+/* ── Ground ── */
+function drawGround() {
+  const gy = PL;
+  const gg = cx.createLinearGradient(0, gy, 0, gy + 14);
+  gg.addColorStop(0, "#58B858"); gg.addColorStop(1, "#48A048");
+  cx.fillStyle = gg; cx.fillRect(0, gy, GW, 14);
+
+  cx.fillStyle = "#46A446";
+  for (let x = 0; x < GW; x += 4) {
+    const h = 2 + Math.sin((x + groundX * 2.5) * 0.13) * 3.2;
+    cx.fillRect(x, gy, 3, h);
+  }
+  cx.fillStyle = "#64C864";
+  for (let x = 2; x < GW; x += 7) {
+    const h = 1 + Math.sin((x + groundX * 2.5 + 3) * 0.13) * 1.8;
+    cx.fillRect(x, gy - 1, 2, h);
+  }
+
+  const eg = cx.createLinearGradient(0, gy + 14, 0, GH);
+  eg.addColorStop(0, "#C4A265"); eg.addColorStop(0.3, "#B89555"); eg.addColorStop(1, "#9E7840");
+  cx.fillStyle = eg; cx.fillRect(0, gy + 14, GW, GND_H - 14);
+
+  cx.fillStyle = "#B08E50"; cx.fillRect(0, gy + 14, GW, 2);
+
+  cx.fillStyle = "rgba(140,110,60,0.3)";
+  for (let i = 0; i < 24; i++) {
+    const dx = ((i * 41 + Math.floor(groundX * 0.4) * 19) % GW + GW) % GW;
+    cx.fillRect(dx, gy + 20 + (i * 15) % (GND_H - 28), 3, 2);
+  }
+}
+
+/* ── Particles ── */
+function drawParticles() {
+  for (let i = 0; i < particles.length; i++) {
+    const p = particles[i];
+    const a = clamp(p.life, 0, 1);
+    const r = Math.max(0.4, p.size * (0.3 + a * 0.7));
+    cx.globalAlpha = a * 0.75;
+    cx.fillStyle = `rgb(${p.r},${p.g},${p.b})`;
+    cx.beginPath(); cx.arc(p.x, p.y, r, 0, Math.PI * 2); cx.fill();
+  }
+  cx.globalAlpha = 1;
+}
+
+/* ── Vignette ── */
+function drawVignette() {
+  const g = cx.createRadialGradient(GW / 2, GH / 2, GH * 0.3, GW / 2, GH / 2, GH * 0.72);
+  g.addColorStop(0, "rgba(0,0,0,0)");
+  g.addColorStop(1, "rgba(0,0,0,0.12)");
+  cx.fillStyle = g;
+  cx.fillRect(0, 0, GW, GH);
+}
+
+/* ── HUD ── */
+function drawUI() {
+  cx.lineJoin = "round";
+  cx.lineCap = "round";
+
+  if (state === ST_PLAY) drawHUD();
+
+  /* Level up */
+  if (lvlFlashT > 0) {
+    let a;
+    if (lvlFlashT > 1.7) a = smoothstep(2, 1.7, lvlFlashT);
+    else if (lvlFlashT > 0.4) a = 1;
+    else a = smoothstep(0, 0.4, lvlFlashT);
+    a = clamp(a, 0, 1);
+
+    cx.save();
+    cx.globalAlpha = a;
+    cx.textAlign = "center"; cx.textBaseline = "middle";
+    cx.font = 'bold 40px "Arial Black",Impact,sans-serif';
+    cx.strokeStyle = "#7A5500"; cx.lineWidth = 5;
+    cx.strokeText("LEVEL " + level + "!", GW / 2, PL / 2 - 95);
+    cx.fillStyle = "#FFD700";
+    cx.fillText("LEVEL " + level + "!", GW / 2, PL / 2 - 95);
+    cx.restore();
+  }
+
+  if (state === ST_MENU) drawMenu();
+  if (state === ST_DEAD) drawGameOver();
+}
+
+function drawHUD() {
+  /* Score — pop animation */
+  const pop = 1 + Math.max(0, scorePopT) * 2;
+  const sc = Math.round(displayScore);
+
+  cx.save();
+  cx.textAlign = "center"; cx.textBaseline = "middle";
+  cx.translate(GW / 2, 50);
+  cx.scale(pop, pop);
+  cx.font = 'bold 56px "Arial Black",Impact,sans-serif';
+  cx.strokeStyle = "#1a1a1a"; cx.lineWidth = 7;
+  cx.strokeText(String(sc), 0, 0);
+  cx.fillStyle = "#fff";
+  cx.fillText(String(sc), 0, 0);
+  cx.restore();
+
+  /* Level badge */
+  cx.save();
+  cx.textAlign = "left"; cx.textBaseline = "middle";
+  cx.font = 'bold 20px Arial,sans-serif';
+  cx.strokeStyle = "#1a1a1a"; cx.lineWidth = 3.5;
+  cx.strokeText("Lv." + level, 14, 28);
+  cx.fillStyle = "#fff";
+  cx.fillText("Lv." + level, 14, 28);
+  cx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  cx.beginPath();
+  cx.moveTo(x + r, y);
+  cx.arcTo(x + w, y, x + w, y + h, r);
+  cx.arcTo(x + w, y + h, x, y + h, r);
+  cx.arcTo(x, y + h, x, y, r);
+  cx.arcTo(x, y, x + w, y, r);
+  cx.closePath();
+}
+
+/* ── Menu ── */
+function drawMenu() {
+  cx.fillStyle = "rgba(0,0,0,0.12)";
+  cx.fillRect(0, 0, GW, GH);
+
+  cx.save();
+  cx.textAlign = "center"; cx.textBaseline = "middle";
+
+  /* Card */
+  const cX = GW / 2 - 175, cY = 68, cW = 350, cH = 120;
+
+  cx.fillStyle = "rgba(0,0,0,0.10)";
+  roundRect(cX + 3, cY + 3, cW, cH, 14); cx.fill();
+
+  const tg = cx.createLinearGradient(0, cY, 0, cY + cH);
+  tg.addColorStop(0, "#FFFEF5"); tg.addColorStop(1, "#F8F0D0");
+  cx.fillStyle = tg;
+  roundRect(cX, cY, cW, cH, 14); cx.fill();
+  cx.strokeStyle = "#A08050"; cx.lineWidth = 1.8;
+  roundRect(cX, cY, cW, cH, 14); cx.stroke();
+
+  cx.font = 'bold 46px "Arial Black",Impact,sans-serif';
+  cx.strokeStyle = "#222"; cx.lineWidth = 4.5;
+  cx.strokeText("ZIPPY ZEBRA", GW / 2, cY + 37);
+  cx.fillStyle = "#2a2a2a";
+  cx.fillText("ZIPPY ZEBRA", GW / 2, cY + 37);
+
+  const dg = cx.createLinearGradient(GW / 2 - 115, 0, GW / 2 + 115, 0);
+  dg.addColorStop(0, "transparent"); dg.addColorStop(0.2, "#D4AF37"); dg.addColorStop(0.8, "#D4AF37"); dg.addColorStop(1, "transparent");
+  cx.strokeStyle = dg; cx.lineWidth = 1.8;
+  cx.beginPath(); cx.moveTo(GW / 2 - 115, cY + 60); cx.lineTo(GW / 2 + 115, cY + 60); cx.stroke();
+
+  cx.font = 'italic 16px Georgia,"Times New Roman",serif';
+  cx.fillStyle = "#777";
+  cx.fillText('"How far can Zippy fly?"', GW / 2, cY + 85);
+
+  /* Zebra preview */
+  drawZebra(GW / 2, 280 + Math.sin(t * 2.3) * 11, Math.sin(t * 1.4) * 0.11, 0);
+
+  if (highScore > 0) {
+    cx.font = 'bold 19px Arial,sans-serif';
+    cx.fillStyle = "#D4AF37";
+    cx.fillText("★  Best: " + highScore + "  ★", GW / 2, 375);
+  }
+
+  const blink = Math.floor(t * 2.2) % 3;
+  if (blink !== 2) {
+    cx.font = 'bold 19px Arial,sans-serif';
+    cx.fillStyle = blink === 0 ? "rgba(255,255,255,0.50)" : "#fff";
+    cx.fillText("Tap or Press SPACE", GW / 2, 430);
+  }
+
+  cx.restore();
+}
+
+/* ── Game Over ── */
+function drawGameOver() {
+  const fade = clamp(deathFadeT / 0.4, 0, 1);
+
+  cx.fillStyle = `rgba(0,0,0,${0.40 * fade})`;
+  cx.fillRect(0, 0, GW, GH);
+
+  if (fade < 0.3) return;
+
+  const a = smoothstep(0.3, 0.7, deathFadeT);
+  cx.save();
+  cx.globalAlpha = a;
+  cx.textAlign = "center"; cx.textBaseline = "middle";
+  cx.lineJoin = "round";
+
+  cx.font = 'bold 48px "Arial Black",Impact,sans-serif';
+  cx.strokeStyle = "#1a1a1a"; cx.lineWidth = 5.5;
+  cx.strokeText("GAME OVER", GW / 2, 125);
+  cx.fillStyle = "#fff";
+  cx.fillText("GAME OVER", GW / 2, 125);
+
+  const pw = 250, ph = 200, px = (GW - pw) / 2, py = 162;
+
+  cx.fillStyle = "rgba(0,0,0,0.08)";
+  roundRect(px + 2, py + 3, pw, ph, 13); cx.fill();
+
+  const pg = cx.createLinearGradient(0, py, 0, py + ph);
+  pg.addColorStop(0, "#FFFEF5"); pg.addColorStop(1, "#F5EDCC");
+  cx.fillStyle = pg;
+  roundRect(px, py, pw, ph, 13); cx.fill();
+  cx.strokeStyle = "#A08050"; cx.lineWidth = 1.8;
+  roundRect(px, py, pw, ph, 13); cx.stroke();
+
+  cx.strokeStyle = "#ddd"; cx.lineWidth = 1;
+  cx.beginPath(); cx.moveTo(GW / 2 - 95, py + ph * 0.43); cx.lineTo(GW / 2 + 95, py + ph * 0.43); cx.stroke();
+
+  const sc = Math.round(score);
+
+  cx.font = '12px Arial,sans-serif'; cx.fillStyle = "#999";
+  cx.fillText("SCORE", GW / 2, py + 30);
+  cx.font = 'bold 46px "Arial Black",Impact,sans-serif'; cx.fillStyle = "#2a2a2a";
+  cx.fillText(String(sc), GW / 2, py + 68);
+
+  cx.font = '12px Arial,sans-serif'; cx.fillStyle = "#999";
+  cx.fillText("BEST", GW / 2, py + 105);
+  cx.font = 'bold 38px "Arial Black",Impact,sans-serif'; cx.fillStyle = "#D4AF37";
+  cx.fillText(String(highScore), GW / 2, py + 145);
+
+  cx.font = '12px Arial,sans-serif'; cx.fillStyle = "#aaa";
+  cx.fillText("Level " + level + " reached", GW / 2, py + ph + 18);
+
+  if (isNewBest && sc > 0) {
+    cx.font = 'bold 30px "Arial Black",Impact,sans-serif';
+    cx.strokeStyle = "#7A5500"; cx.lineWidth = 3.5;
+    cx.strokeText("★ NEW BEST! ★", GW / 2, 420);
+    cx.fillStyle = "#FFD700";
+    cx.fillText("★ NEW BEST! ★", GW / 2, 420);
+  }
+
+  if (deathFadeT > 0.6) {
+    const blink = Math.floor(t * 2.2) % 3;
+    if (blink !== 2) {
+      cx.font = 'bold 18px Arial,sans-serif';
+      cx.fillStyle = blink === 0 ? "rgba(255,255,255,0.50)" : "#fff";
+      cx.fillText("Tap or Press SPACE", GW / 2, 520);
+    }
+  }
+
+  cx.restore();
+}
+
+/* ═══════════════════════════════════════════════
+   GAME LOOP — fixed timestep accumulator
+   ═══════════════════════════════════════════════ */
+function loop(ts) {
+  requestAnimationFrame(loop);
+
+  const now = ts / 1000;
+  if (lastTS < 0) { lastTS = now; return; }
+
+  let dt = now - lastTS;
+  lastTS = now;
+  if (dt > MAX_ACC) dt = MAX_ACC;
+  if (dt <= 0) return;
+
+  accum += dt;
+  while (accum >= FDT) {
+    update(FDT);
+    accum -= FDT;
+  }
+
+  render();
+}
+
+/* ═══════════════════════════════════════════════
+   INIT
+   ═══════════════════════════════════════════════ */
+function init() {
+  try { highScore = parseInt(localStorage.getItem("zippyZebraHighScore")) || 0; } catch (e) { highScore = 0; }
+
+  resize();
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", () => setTimeout(resize, 80));
+
+  /* ─ Input: pointer events (unified touch + mouse) ─ */
+  cv.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    handleTap();
+  }, false);
+
+  /* Keyboard */
+  document.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.key === " " || e.code === "ArrowUp") {
+      e.preventDefault();
+      handleTap();
+    }
+  });
+
+  /* Aggressively prevent mobile scroll/zoom/bounce */
+  const prevent = (e) => e.preventDefault();
+  document.addEventListener("touchmove", prevent, { passive: false });
+  document.addEventListener("touchstart", prevent, { passive: false });
+  document.addEventListener("gesturestart", prevent);
+  document.addEventListener("gesturechange", prevent);
+  document.addEventListener("gestureend", prevent);
+  document.addEventListener("contextmenu", prevent);
+  document.addEventListener("selectstart", prevent);
+  /* Prevent double-tap zoom */
+  let lastTouchEnd = 0;
+  document.addEventListener("touchend", (e) => {
+    const now = Date.now();
+    if (now - lastTouchEnd < 300) e.preventDefault();
+    lastTouchEnd = now;
+  }, false);
+  /* Prevent pinch zoom via wheel */
+  document.addEventListener("wheel", prevent, { passive: false });
+
+  /* Audio resume on interaction */
+  const resume = () => { ensureAudio(); };
+  document.addEventListener("click", resume, { once: true, passive: true });
+  document.addEventListener("touchstart", resume, { once: true, passive: true });
+  document.addEventListener("keydown", resume, { once: true, passive: true });
+
+  /* Visibility — reset timing on return */
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { lastTS = -1; accum = 0; }
+  });
+
+  resetGame();
+  requestAnimationFrame(loop);
+}
+
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+else init();
+
+})();
+</script>
+</body>
+</html>
